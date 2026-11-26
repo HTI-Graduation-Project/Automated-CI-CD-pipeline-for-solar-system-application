@@ -215,3 +215,135 @@ See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 ## Access Application on Browser
     http://localhost:3000/
 
+
+    # Solar System App: AWS Infrastructure + Automated CI/CD
+
+A graduation project that takes a small **Node.js + MongoDB "Solar System" web app** and runs it the way a real team would: the cloud is built with code, and every change to the app is tested, packaged and shipped automatically.
+
+The project is split into **two repositories**. One builds the place where the app lives. The other builds and ships the app itself.
+
+| # | Repository | Job | Main tech |
+|---|------------|-----|-----------|
+| 1 | [`solar-system-application-aws-infrastructure`](https://github.com/HTI-Graduation-Project/solar-system-application-aws-infrastructure) | Creates the AWS platform (Kubernetes cluster on EKS) | Terraform, AWS, S3 remote state, GitHub Actions |
+| 2 | [`Automated-CI-CD-pipeline-for-solar-system-application`](https://github.com/HTI-Graduation-Project/Automated-CI-CD-pipeline-for-solar-system-application) | Holds the app code and the pipeline that tests, builds and deploys it | Node.js, MongoDB, Docker, Kubernetes, GitHub Actions, monitoring |
+
+Each repo has its own README with the deep details:
+
+- Infrastructure repo: see [`infrastructure/README.md`](infrastructure/README.md)
+- App + CI/CD repo: see [`cicd-app/README.md`](cicd-app/README.md)
+
+---
+
+## 1. The big picture
+
+Think of it like a restaurant:
+
+- **Repo 1 (infrastructure)** builds the *kitchen*: the AWS network and the Kubernetes cluster.
+- **Repo 2 (app + CI/CD)** is the *recipe and the delivery team*: the app code, plus an automatic process that cooks it (build), tastes it (test) and serves it (deploy) into the kitchen.
+
+```mermaid
+flowchart LR
+    Dev([Developer]) -->|git push| R2[Repo 2: App + CI/CD]
+    Dev -->|git push| R1[Repo 1: Infrastructure]
+
+    R1 -->|GitHub Actions runs terraform apply| TF[Terraform]
+    TF -->|state file| S3[(S3 bucket: solar-app-s3)]
+    TF -->|creates| EKS[[AWS EKS cluster]]
+
+    R2 -->|GitHub Actions: test, scan, build| IMG[Docker image]
+    IMG -->|deploy with kubernetes/ manifests| EKS
+    EKS --> APP[Solar System app + MongoDB]
+    MON[Monitoring] -.watches.-> EKS
+```
+
+**The one-line connection:** Repo 1 creates the Kubernetes cluster. Repo 2 deploys the app *onto* that cluster. Repo 2 cannot deploy anything until Repo 1 has built the cluster.
+
+---
+
+## 2. How the two repos are connected
+
+| Connection point | In Repo 1 (infrastructure) | In Repo 2 (app + CI/CD) |
+|---|---|---|
+| **The cluster** | Creates it through the `solar-app-eks-module` Terraform module | Deploys the app into it using the files in `kubernetes/` |
+| **Access** | Produces the cluster you connect to with `kubectl` | The pipeline needs credentials/kubeconfig for that same cluster |
+| **AWS account and region** | Backend and state live in `us-east-1` (S3) | Must target the same AWS account and cluster |
+| **Order of work** | Runs first, one time (then only when infra changes) | Runs on every app change, after the cluster exists |
+
+So the rule is simple: **infrastructure first, application second.**
+
+> Note for the team: the exact cluster name and the secrets the pipeline uses are defined inside the module and the workflow files. Keep the cluster name in one agreed place so both repos always point at the same cluster.
+
+---
+
+## 3. Quick start (full flow)
+
+You need: an AWS account, `aws` CLI, `terraform` (1.10 or newer), `kubectl`, `docker`, `node` and `npm`.
+
+### Step A: Build the platform (Repo 1)
+
+```bash
+git clone https://github.com/HTI-Graduation-Project/solar-system-application-aws-infrastructure.git
+cd solar-system-application-aws-infrastructure
+
+aws configure                       # your AWS credentials
+terraform login                     # token for app.terraform.io (private module registry)
+terraform init                      # connects to the S3 backend, downloads the EKS module
+terraform plan
+terraform apply
+```
+
+Then connect `kubectl` to the new cluster:
+
+```bash
+aws eks update-kubeconfig --region <region> --name <cluster-name>
+kubectl get nodes                   # nodes should show Ready
+```
+
+### Step B: Ship the application (Repo 2)
+
+```bash
+git clone https://github.com/HTI-Graduation-Project/Automated-CI-CD-pipeline-for-solar-system-application.git
+cd Automated-CI-CD-pipeline-for-solar-system-application
+
+# Try it locally first
+npm install
+npm test
+npm start                           # open http://localhost:3000/
+```
+
+Deploy to the cluster either by pushing to the branch that triggers the GitHub Actions pipeline, or by hand:
+
+```bash
+kubectl apply -f kubernetes/
+kubectl get pods
+kubectl get svc
+```
+
+Open the service address shown by `kubectl get svc` and you should see the Solar System page.
+
+For every option, variable and troubleshooting tip, use the per-repo READMEs linked at the top.
+
+---
+
+## 4. Tech stack at a glance
+
+- **Cloud:** AWS (EKS, S3)
+- **Infrastructure as Code:** Terraform with a reusable EKS module and remote state in S3
+- **App:** Node.js, Express-style server, MongoDB, plain HTML front end
+- **Containers:** Docker
+- **Orchestration:** Kubernetes
+- **Automation:** GitHub Actions (in both repos)
+- **Observability:** monitoring configuration in the app repo
+
+---
+
+## 5. Things to know before you present or share this
+
+1. **`terraform.tfstate` is committed in the app repo.** State files can contain sensitive values. Remove it from git, add it to `.gitignore`, and rotate any secret that was inside it. Terraform state belongs in the S3 backend (which Repo 1 already uses).
+2. **Never hardcode database passwords.** Pass Mongo credentials with GitHub Actions secrets and Kubernetes Secrets.
+3. **Terraform `use_lockfile`** (native S3 locking) needs Terraform 1.10 or newer.
+
+---
+
+
+
